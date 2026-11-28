@@ -1,4 +1,4 @@
-// Fast exact drop-in for makefun-diff 1.0.0.
+// Fast exact drop-in for makefun-diff 1.0.0 — Phase 2 (exact core).
 //
 // The reference rule (makefun-diff/1): cut each text after every "\n"
 // (a "\r" stays in its line; a final line without "\n" is a line too),
@@ -13,84 +13,125 @@
 // "%" marker after a line that ends its text without a newline are
 // all reproduced exactly.
 //
-// Speed comes from three exact-preserving choices:
-//  1. Lines are interned once into small integer ids (the newline
-//     flag rides in the low bit), so every comparison in the search
-//     is one integer compare instead of a string compare.
-//  2. The Myers search runs in a band around the final diagonal
-//     (the offset the path must end on). The band starts with a
-//     generous margin; if the recovered path ever touches a band
-//     edge, the margin doubles and the search reruns, so the result
-//     is the full search's result whenever the band was too narrow.
-//  3. The patch is assembled from pieces (op, line, newline) joined
-//     once, instead of building one template string per line.
+// Phase 2 strategy (approved 2026-11-28):
+//  A. Exact Myers core: the full greedy search over an Int32Array V,
+//     deletion-wins tie-break, NO diagonal pruning or banding, the
+//     same path and backtracking as the reference.
+//  B. Zero-copy line indexing: lines are indexed by (start, end)
+//     spans into the original text and hashed in place; interning is
+//     collision-safe (hash bucket + full span compare). Line strings
+//     are materialized only for lines actually emitted in the patch.
+//     Custom JSON scanning is deliberately NOT used yet.
 
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 const CONTEXT = 3;
 
-function tokenize(text, intern) {
-  if (text === '') return { parts: [], ids: new Int32Array(0), flags: new Uint8Array(0) };
-  const partsAll = text.split('\n');
-  const endsNL = text.charCodeAt(text.length - 1) === 10;
-  const count = endsNL ? partsAll.length - 1 : partsAll.length;
-  partsAll.length = count;
-  const ids = new Int32Array(count);
-  const flags = new Uint8Array(count);
-  for (let i = 0; i < count; i++) {
-    const p = partsAll[i];
-    const hasNL = endsNL || i < count - 1 ? 1 : 0;
-    flags[i] = hasNL;
-    let base = intern.get(p);
-    if (base === undefined) {
-      base = intern.size;
-      intern.set(p, base);
+// Index the lines of `text` by spans, interning each distinct line
+// (span + newline flag) to a small integer id via `table`
+// (Map<hash, entry[]>). Returns span tables and the id array.
+function indexLines(text, table, state) {
+  const starts = [];
+  const ends = [];
+  const flags = [];
+  const ids = [];
+  const len = text.length;
+  let pos = 0;
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const end = nl === -1 ? len : nl;
+    const hasNL = nl === -1 ? 0 : 1;
+    // FNV-1a over the span's code units, mixed with length + flag.
+    let h = 2166136261;
+    for (let i = pos; i < end; i++) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
     }
-    ids[i] = (base << 1) | hasNL;
+    h ^= end - pos;
+    h = Math.imul(h, 16777619);
+    if (hasNL) h ^= 0x9e3779b9;
+    const hash = h >>> 0;
+    let base = -1;
+    const bucket = table.get(hash);
+    if (bucket !== undefined) {
+      for (let bi = 0; bi < bucket.length; bi++) {
+        const e = bucket[bi];
+        if (e.hasNL !== hasNL || e.end - e.start !== end - pos) continue;
+        const et = e.text;
+        let same = true;
+        for (let i = 0; i < end - pos; i++) {
+          if (et.charCodeAt(e.start + i) !== text.charCodeAt(pos + i)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          base = e.base;
+          break;
+        }
+      }
+    }
+    if (base === -1) {
+      base = state.nextBase++;
+      const entry = { text, start: pos, end, hasNL, base };
+      if (bucket !== undefined) bucket.push(entry);
+      else table.set(hash, [entry]);
+    }
+    starts.push(pos);
+    ends.push(end);
+    flags.push(hasNL);
+    ids.push((base << 1) | hasNL);
+    pos = nl === -1 ? len : nl + 1;
   }
-  return { parts: partsAll, ids, flags };
+  return {
+    text,
+    starts: Int32Array.from(starts),
+    ends: Int32Array.from(ends),
+    flags: Uint8Array.from(flags),
+    ids: Int32Array.from(ids),
+  };
 }
 
-function myersBanded(A, a0, a1, B, b0, b1, margin) {
+// Exact greedy Myers on A[a0:a1] vs B[b0:b1] (integer line ids).
+// Full diagonal range, deletion wins ties, no pruning. The V segment
+// for each d is copied into one growable flat history buffer so the
+// backtrack replays exactly the forward choices.
+function myersExact(A, a0, a1, B, b0, b1) {
   const N = a1 - a0;
   const M = b1 - b0;
-  if (N === 0 && M === 0) return { runs: [], touched: false };
-  if (N === 0) return { runs: [{ kind: INSERT, count: M }], touched: false };
-  if (M === 0) return { runs: [{ kind: DELETE, count: N }], touched: false };
+  if (N === 0 && M === 0) return [];
+  if (N === 0) return [{ kind: INSERT, count: M }];
+  if (M === 0) return [{ kind: DELETE, count: N }];
 
-  const kFinal = N - M;
-  const kLow = Math.min(0, kFinal) - margin;
-  const kHigh = Math.max(0, kFinal) + margin;
-  const width = kHigh - kLow + 1;
-  const offset = -kLow;
-  const V = new Int32Array(width);
-  const history = [];
+  const max = N + M;
+  const offset = max;
+  const V = new Int32Array(2 * max + 1);
+  let histBuf = new Int32Array(1 << 20);
+  let histLen = 0;
+  const histStart = new Int32Array(max + 2);
   let foundD = -1;
 
-  outer: for (let d = 0; d <= N + M; d++) {
-    const kStart = Math.max(-d, kLow);
-    const kEnd = Math.min(d, kHigh);
-    let k = kStart;
-    if (((k - d) & 1) !== 0) k++;
-    for (; k <= kEnd; k += 2) {
+  outer: for (let d = 0; d <= max; d++) {
+    for (let k = -d; k <= d; k += 2) {
       let x;
       if (d === 0) {
         x = 0;
       } else {
-        const canDel = k > kLow && k > -d && V[k - 1 + offset] >= 0 && V[k - 1 + offset] < N;
-        const canIns = k < kHigh && k < d && V[k + 1 + offset] >= 0 && V[k + 1 + offset] - (k + 1) < M;
+        const vDel = V[offset + k - 1];
+        const vIns = V[offset + k + 1];
+        const canDel = k > -d && vDel >= 0 && vDel < N;
+        const canIns = k < d && vIns >= 0 && vIns - (k + 1) < M;
         if (!canDel && !canIns) {
-          V[k + offset] = -1;
+          V[offset + k] = -1;
           continue;
         } else if (!canDel) {
-          x = V[k + 1 + offset];
+          x = vIns;
         } else if (!canIns) {
-          x = V[k - 1 + offset] + 1;
+          x = vDel + 1;
         } else {
-          const byDel = V[k - 1 + offset] + 1;
-          const byIns = V[k + 1 + offset];
-          x = byDel >= byIns ? byDel : byIns;
+          const byDel = vDel + 1;
+          x = byDel >= vIns ? byDel : vIns;
         }
       }
       let y = x - k;
@@ -98,21 +139,31 @@ function myersBanded(A, a0, a1, B, b0, b1, margin) {
         x++;
         y++;
       }
-      V[k + offset] = x;
+      V[offset + k] = x;
       if (x >= N && y >= M) {
         foundD = d;
-        history.push(V.slice());
-        break outer;
+        break;
       }
     }
-    history.push(V.slice());
+    // Record this d's V segment [-d, d] into the flat history.
+    const segLen = 2 * d + 1;
+    if (histLen + segLen > histBuf.length) {
+      let cap = histBuf.length * 2;
+      while (cap < histLen + segLen) cap *= 2;
+      const grown = new Int32Array(cap);
+      grown.set(histBuf.subarray(0, histLen));
+      histBuf = grown;
+    }
+    histStart[d] = histLen;
+    histBuf.set(V.subarray(offset - d, offset + d + 1), histLen);
+    histLen += segLen;
+    if (foundD === d) break outer;
   }
-  if (foundD < 0) return { runs: null, touched: true };
 
+  // Backtrack from (N, M) through the recorded history.
   let x = N;
   let y = M;
   const runsRev = [];
-  let touched = false;
   const pushRev = (kind, count) => {
     if (!count) return;
     const last = runsRev[runsRev.length - 1];
@@ -121,16 +172,17 @@ function myersBanded(A, a0, a1, B, b0, b1, margin) {
   };
   for (let d = foundD; d > 0; d--) {
     const k = x - y;
-    if (k <= kLow || k >= kHigh) touched = true;
-    const Vprev = history[d - 1];
-    const canDel = k > kLow && k > -d && Vprev[k - 1 + offset] >= 0 && Vprev[k - 1 + offset] < N;
-    const canIns = k < kHigh && k < d && Vprev[k + 1 + offset] >= 0 && Vprev[k + 1 + offset] - (k + 1) < M;
+    const base = histStart[d - 1];
+    const vDel = histBuf[base + k - 1 + (d - 1)];
+    const vIns = histBuf[base + k + 1 + (d - 1)];
+    const canDel = k > -d && vDel >= 0 && vDel < N;
+    const canIns = k < d && vIns >= 0 && vIns - (k + 1) < M;
     let isDel;
     if (!canDel) isDel = false;
     else if (!canIns) isDel = true;
-    else isDel = Vprev[k - 1 + offset] + 1 >= Vprev[k + 1 + offset];
+    else isDel = vDel + 1 >= vIns;
     const prevK = isDel ? k - 1 : k + 1;
-    const prevX = Vprev[prevK + offset];
+    const prevX = histBuf[base + prevK + (d - 1)];
     const prevY = prevX - prevK;
     const midX = prevX + (isDel ? 1 : 0);
     const snake = x - midX;
@@ -148,14 +200,12 @@ function myersBanded(A, a0, a1, B, b0, b1, margin) {
     if (last && last.kind === r.kind) last.count += r.count;
     else runs.push({ kind: r.kind, count: r.count });
   }
-  return { runs, touched };
+  return runs;
 }
 
-function patchFromRuns(aTok, bTok, runs) {
-  const a = aTok.parts;
-  const b = bTok.parts;
-  const n = a.length;
-  const m = b.length;
+function patchFromRuns(aIdx, bIdx, runs) {
+  const n = aIdx.ids.length;
+  const m = bIdx.ids.length;
 
   const changes = [];
   let o = 0;
@@ -193,6 +243,14 @@ function patchFromRuns(aTok, bTok, runs) {
   }
 
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
+  const emitA = (idx, op) => {
+    out.push(op, aIdx.text.slice(aIdx.starts[idx], aIdx.ends[idx]), '\n');
+    if (!aIdx.flags[idx]) out.push('%\n');
+  };
+  const emitB = (idx, op) => {
+    out.push(op, bIdx.text.slice(bIdx.starts[idx], bIdx.ends[idx]), '\n');
+    if (!bIdx.flags[idx]) out.push('%\n');
+  };
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -204,26 +262,12 @@ function patchFromRuns(aTok, bTok, runs) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) {
-        out.push('=', a[at], '\n');
-        if (!aTok.flags[at]) out.push('%\n');
-      }
-      for (let i = 0; i < c.dels; i++) {
-        const idx = c.o + i;
-        out.push('-', a[idx], '\n');
-        if (!aTok.flags[idx]) out.push('%\n');
-      }
-      for (let i = 0; i < c.ins; i++) {
-        const idx = c.p + i;
-        out.push('+', b[idx], '\n');
-        if (!bTok.flags[idx]) out.push('%\n');
-      }
+      for (; at < c.o; at++) emitA(at, '=');
+      for (let i = 0; i < c.dels; i++) emitA(c.o + i, '-');
+      for (let i = 0; i < c.ins; i++) emitB(c.p + i, '+');
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) {
-      out.push('=', a[at], '\n');
-      if (!aTok.flags[at]) out.push('%\n');
-    }
+    for (; at < oldEnd; at++) emitA(at, '=');
   }
   return out.join('');
 }
@@ -232,11 +276,12 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  const intern = new Map();
-  const aTok = tokenize(input.old, intern);
-  const bTok = tokenize(input.new, intern);
-  const A = aTok.ids;
-  const B = bTok.ids;
+  const table = new Map();
+  const state = { nextBase: 0 };
+  const aIdx = indexLines(input.old, table, state);
+  const bIdx = indexLines(input.new, table, state);
+  const A = aIdx.ids;
+  const B = bIdx.ids;
   const n = A.length;
   const m = B.length;
 
@@ -245,18 +290,9 @@ export function run(input) {
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
 
-  let margin = 128;
-  let res = myersBanded(A, prefix, n - suffix, B, prefix, m - suffix, margin);
-  let tries = 0;
-  while ((res.runs === null || res.touched) && tries < 10) {
-    margin *= 2;
-    tries++;
-    res = myersBanded(A, prefix, n - suffix, B, prefix, m - suffix, margin);
-  }
-
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  for (const r of res.runs) runs.push(r);
+  for (const r of myersExact(A, prefix, n - suffix, B, prefix, m - suffix)) runs.push(r);
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
   const merged = [];
@@ -265,5 +301,5 @@ export function run(input) {
     if (last && last.kind === r.kind) last.count += r.count;
     else merged.push({ kind: r.kind, count: r.count });
   }
-  return patchFromRuns(aTok, bTok, merged);
+  return patchFromRuns(aIdx, bIdx, merged);
 }

@@ -11,12 +11,13 @@ entered by **@badd-airdrop2**.
 
 `solve.js` returns, for every `{ old, new }` pair, exactly the
 patch makefun-diff 1.0.0 returns — same line cutting, same common
-prefix/suffix handling, same Myers furthest-reaching search with
-the deletion tie-break, same hunk grouping and `%` markers — and
-does it faster by interning lines into integer ids, running the
-search in an adaptive band around the final diagonal (widening
-whenever the recovered path touches an edge), and assembling the
-patch from pieces joined once.
+prefix/suffix handling, same greedy Myers furthest-reaching search
+with the deletion tie-break and no diagonal pruning, same hunk
+grouping and `%` markers. It runs that exact search allocation-free
+over an `Int32Array` V with a flat recorded history, indexes lines
+zero-copy by spans into the original text with collision-safe
+hash interning, and materializes line strings only for lines
+actually emitted in the patch.
 
 ## Run
 
